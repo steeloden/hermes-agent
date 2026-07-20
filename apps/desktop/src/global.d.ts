@@ -84,6 +84,53 @@ declare global {
       openPreviewInBrowser?: (url: string) => Promise<void>
       fetchLinkTitle: (url: string) => Promise<string>
       sanitizeWorkspaceCwd: (cwd?: null | string) => Promise<{ cwd: string; sanitized: boolean }>
+      workspaceActivation?: {
+        prepare: (payload: {
+          requestId: string
+          requestVersion: string
+          requestedWorkspace: string
+        }) => Promise<{
+          request_id: string
+          request_version: string
+          requested_workspace: string
+          process_id: number
+          receipt_path: string
+          idempotent_replay: boolean
+          existing_receipt: null | {
+            schema_version: number
+            request_id: string
+            request_version: string
+            status: 'activated' | 'failed'
+            requested_workspace: string
+            activated_workspace: null | string
+            process_id: number
+            timestamp_utc: string
+            error: null | string
+          }
+        }>
+        record: (payload: {
+          requestId: string
+          requestVersion: string
+          status: 'activated' | 'failed'
+          requestedWorkspace: string
+          activatedWorkspace?: string
+          error?: string
+        }) => Promise<{
+          receipt: {
+            schema_version: number
+            request_id: string
+            request_version: string
+            status: 'activated' | 'failed'
+            requested_workspace: string
+            activated_workspace: null | string
+            process_id: number
+            timestamp_utc: string
+            error: null | string
+          }
+          receipt_path: string
+          idempotent_replay: boolean
+        }>
+      }
       settings: {
         getDefaultProjectDir: () => Promise<{ defaultLabel: string; dir: null | string; resolvedCwd: string }>
         pickDefaultProjectDir: () => Promise<{ canceled: boolean; dir: null | string }>

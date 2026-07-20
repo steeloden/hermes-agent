@@ -1,3 +1,9 @@
+import { resolveDesktopDeepLink } from './desktop-deep-link'
+import {
+  createWorkspaceActivationQueue,
+  createWorkspaceActivationReadinessGate,
+  runWorkspaceActivation
+} from './desktop-workspace-activation'
 import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react'
@@ -212,6 +218,14 @@ function sessionsToKeep(scope?: string): Set<string> {
 }
 
 export function DesktopController() {
+  const enqueueWorkspaceActivation = useMemo(
+    () => createWorkspaceActivationQueue(),
+    []
+  )
+  const workspaceActivationReadiness = useMemo(
+    () => createWorkspaceActivationReadinessGate(),
+    []
+  )
   const queryClient = useQueryClient()
   const location = useLocation()
   const navigate = useNavigate()
@@ -221,6 +235,11 @@ export function DesktopController() {
   const refreshSessionsRequestRef = useRef(0)
 
   const gatewayState = useStore($gatewayState)
+
+  useEffect(() => {
+    workspaceActivationReadiness.setReady(gatewayState === 'open')
+  }, [gatewayState, workspaceActivationReadiness])
+
   const activeSessionId = useStore($activeSessionId)
   const currentCwd = useStore($currentCwd)
   const freshDraftReady = useStore($freshDraftReady)
@@ -351,36 +370,6 @@ export function DesktopController() {
     const unsubscribe = window.hermesDesktop?.onNotificationAction?.(({ actionId, sessionId }) => {
       void respondToApprovalAction(sessionId ?? null, actionId)
     })
-
-    return () => unsubscribe?.()
-  }, [])
-
-  // hermes:// deep links (e.g. a docs "Send to App" button for an automation blueprint).
-  // Build the equivalent /blueprint slash command from the payload and drop
-  // it into the composer — the user reviews/edits, then sends; the agent (or
-  // the shared command handler) creates the job. Signal readiness so a link
-  // that arrived during boot is flushed exactly once.
-  useEffect(() => {
-    const unsubscribe = window.hermesDesktop?.onDeepLink?.(payload => {
-      if (!payload || payload.kind !== 'blueprint' || !payload.name) {
-        return
-      }
-
-      const slots = Object.entries(payload.params || {})
-        .map(([k, v]) => {
-          const sval = /\s/.test(v) ? `"${v.replace(/"/g, '\\"')}"` : v
-
-          return `${k}=${sval}`
-        })
-        .join(' ')
-
-      const command = `/blueprint ${payload.name}${slots ? ' ' + slots : ''}`
-      requestComposerInsert(command, { mode: 'block', target: 'main' })
-      requestComposerFocus('main')
-    })
-
-    // Tell the main process the renderer is ready to receive deep links.
-    void window.hermesDesktop?.signalDeepLinkReady?.()
 
     return () => unsubscribe?.()
   }, [])
@@ -844,45 +833,106 @@ export function DesktopController() {
     [activeSessionIdRef, updateSessionState]
   )
 
-  const startSessionInWorkspace = useCallback(
-    (path: null | string) => {
+  const activateSessionInWorkspace = useCallback(
+    async (path: null | string): Promise<null | string> => {
       startFreshSessionDraft()
 
-      // A worktree lane carries its own path; the trunk "+" can be path-less (the
-      // main checkout is implicit), so fall back to the active project's root
-      // instead of no-op'ing on null — that was "+ on main does nothing".
+      // A worktree lane carries its own path; the trunk "+" can be path-less.
       const target = path?.trim() || resolveNewSessionCwd()
 
       if (!target) {
-        return
+        return null
       }
 
-      // The next message creates the backend session in $currentCwd, so seed
-      // it (and the branch) from the workspace the user clicked the + on.
+      // Seed the draft immediately, then ask the gateway for the actual
+      // resolved project cwd. External activation receipts are not written
+      // until this await succeeds and returns that resolved workspace.
       setCurrentCwd(target)
-      void requestGateway<{ branch?: string; cwd?: string }>('config.get', { key: 'project', cwd: target })
-        .then(info => {
-          const resolved = info.cwd || target
 
-          setCurrentCwd(resolved)
-          setCurrentBranch(info.branch || '')
+      const info = await requestGateway<{ branch?: string; cwd?: string }>(
+        'config.get',
+        { key: 'project', cwd: target }
+      )
 
-          // An EXPLICIT target (a worktree/lane path — e.g. just-created via
-          // "convert a branch" / "new worktree") drills the sidebar into that
-          // project so the new lane is visible at once. Without this, a brand-new
-          // worktree session is invisible from the all-projects overview (the
-          // live overlay skips `.worktrees` rows, and the session.info cwd-follow
-          // only fires on a same-session move, not a fresh session). The
-          // path-less trunk "+" keeps the current scope untouched.
-          if (path?.trim()) {
-            restoreWorktree(resolved)
-            void followActiveSessionCwd(resolved)
-          }
-        })
-        .catch(() => undefined)
+      const resolved = info.cwd || target
+
+      setCurrentCwd(resolved)
+      setCurrentBranch(info.branch || '')
+
+      if (path?.trim()) {
+        restoreWorktree(resolved)
+        void followActiveSessionCwd(resolved)
+      }
+
+      return resolved
     },
     [requestGateway, startFreshSessionDraft]
   )
+
+  // Preserve existing internal UI behavior: callers that merely open a new
+  // workspace session do not surface gateway-resolution failures.
+  const startSessionInWorkspace = useCallback(
+    (path: null | string) => {
+      void activateSessionInWorkspace(path).catch(() => undefined)
+    },
+    [activateSessionInWorkspace]
+  )
+
+  // hermes:// deep links.
+  // Workspace links use a versioned request id and only acknowledge activation
+  // after the gateway resolves the actual workspace cwd.
+  useEffect(() => {
+    const unsubscribe = window.hermesDesktop?.onDeepLink?.(payload => {
+      const action = resolveDesktopDeepLink(payload)
+
+      if (action.kind === 'workspace-open') {
+        const activationBridge =
+          window.hermesDesktop?.workspaceActivation
+
+        if (!activationBridge) {
+          return
+        }
+
+        void enqueueWorkspaceActivation(() =>
+          runWorkspaceActivation(
+            {
+              path: action.path,
+              requestId: action.requestId,
+              requestVersion: action.requestVersion
+            },
+            activationBridge,
+            async path => {
+              await workspaceActivationReadiness.waitUntilReady()
+
+              return activateSessionInWorkspace(path)
+            }
+          )
+        )
+
+        return
+      }
+
+      if (action.kind !== 'blueprint') {
+        return
+      }
+
+      requestComposerInsert(
+        action.command,
+        { mode: 'block', target: 'main' }
+      )
+      requestComposerFocus('main')
+    })
+
+    // Tell the main process the renderer is ready to receive deep links.
+    // A link that arrived during boot is flushed exactly once.
+    void window.hermesDesktop?.signalDeepLinkReady?.()
+
+    return () => unsubscribe?.()
+  }, [
+    activateSessionInWorkspace,
+    enqueueWorkspaceActivation,
+    workspaceActivationReadiness
+  ])
 
   // Composer "branch off into a new worktree": the composer already created the
   // worktree and cleared its draft; open a fresh session anchored to that tree,

@@ -87,6 +87,14 @@ const {
 } = require('./desktop-uninstall.cjs')
 const { isPackagedInstallPath: isPackagedInstallPathUnderRoots } = require('./workspace-cwd.cjs')
 const {
+  prepareWorkspaceActivation,
+  recordWorkspaceActivationReceipt
+} = require('./workspace-activation-receipt.cjs')
+const {
+  createDeepLinkPendingQueue,
+  parseHermesDeepLink
+} = require('./deep-link-routing.cjs')
+const {
   MIN_WIDTH: WINDOW_MIN_WIDTH,
   MIN_HEIGHT: WINDOW_MIN_HEIGHT,
   sanitizeWindowState,
@@ -362,6 +370,10 @@ const DESKTOP_WINDOW_STATE_PATH = path.join(app.getPath('userData'), 'window-sta
 // ~/.hermes/active_profile file. Unset (null) preserves the legacy behavior:
 // no --profile flag, so the backend honors active_profile / default.
 const DESKTOP_PROFILE_CONFIG_PATH = path.join(app.getPath('userData'), 'active-profile.json')
+const WORKSPACE_ACTIVATION_RECEIPT_ROOT =
+  process.env.HERMES_DESKTOP_WORKSPACE_ACTIVATION_RECEIPT_ROOT
+    ? path.resolve(process.env.HERMES_DESKTOP_WORKSPACE_ACTIVATION_RECEIPT_ROOT)
+    : path.join(HERMES_HOME, 'workspace-activation-receipts')
 // Mirrors hermes_cli.profiles._PROFILE_ID_RE so we never hand the backend a
 // value its profile resolver would reject and exit on.
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
@@ -6611,6 +6623,20 @@ ipcMain.handle('hermes:setting:defaultProjectDir:get', async () => ({
 
 ipcMain.handle('hermes:workspace:sanitize', async (_event, cwd) => sanitizeWorkspaceCwd(cwd))
 
+ipcMain.handle('hermes:workspace-activation:prepare', async (_event, payload) =>
+  prepareWorkspaceActivation(payload, {
+    receiptRoot: WORKSPACE_ACTIVATION_RECEIPT_ROOT,
+    processId: process.pid
+  })
+)
+
+ipcMain.handle('hermes:workspace-activation:record', async (_event, payload) =>
+  recordWorkspaceActivationReceipt(payload, {
+    receiptRoot: WORKSPACE_ACTIVATION_RECEIPT_ROOT,
+    processId: process.pid
+  })
+)
+
 ipcMain.handle('hermes:setting:defaultProjectDir:set', async (_event, dir) => {
   const next = typeof dir === 'string' && dir.trim() ? dir.trim() : null
 
@@ -7346,7 +7372,7 @@ ipcMain.handle('hermes:vscode-theme:search', async (_event, query) => searchMark
 // Win/Linux running-app 'second-instance' (argv), Win/Linux cold-start argv.
 // ---------------------------------------------------------------------------
 const HERMES_PROTOCOL = 'hermes'
-let _pendingDeepLink = null
+const _pendingDeepLinks = createDeepLinkPendingQueue()
 let _rendererReadyForDeepLink = false
 
 function _extractDeepLink(argv) {
@@ -7354,28 +7380,9 @@ function _extractDeepLink(argv) {
   return argv.find(a => typeof a === 'string' && a.startsWith(`${HERMES_PROTOCOL}://`)) || null
 }
 
-function handleDeepLink(url) {
-  if (!url || typeof url !== 'string') return
-  let parsed
-  try {
-    parsed = new URL(url)
-  } catch {
-    rememberLog(`[deeplink] ignoring malformed url: ${url}`)
-    return
-  }
-  // hermes://blueprint/<key>?slot=val  -> host="blueprint", path="/<key>"
-  const kind = parsed.hostname || ''
-  const name = decodeURIComponent((parsed.pathname || '').replace(/^\//, ''))
-  const params = {}
-  parsed.searchParams.forEach((v, k) => {
-    params[k] = v
-  })
-  const payload = { kind, name, params }
+function _deliverDeepLinkPayload(payload) {
+  const { kind, name } = payload
 
-  if (!_rendererReadyForDeepLink || !mainWindow || mainWindow.isDestroyed()) {
-    _pendingDeepLink = payload
-    return
-  }
   try {
     if (mainWindow.isMinimized()) mainWindow.restore()
     mainWindow.focus()
@@ -7386,22 +7393,52 @@ function handleDeepLink(url) {
   }
 }
 
-// Renderer calls this (via IPC) once it has mounted its deep-link listener, so
-// a link that arrived during boot/install is flushed exactly once.
+function _routeDeepLinkPayload(payload) {
+  if (!_rendererReadyForDeepLink || !mainWindow || mainWindow.isDestroyed()) {
+    _pendingDeepLinks.push(payload)
+    return
+  }
+
+  _deliverDeepLinkPayload(payload)
+}
+
+function handleDeepLink(url) {
+  const result = parseHermesDeepLink(url, HERMES_PROTOCOL)
+
+  if (!result.ok) {
+    const detail = result.duplicateParam
+      ? ` (${result.duplicateParam})`
+      : ''
+
+    rememberLog(`[deeplink] ignoring ${result.reason}${detail}: ${url}`)
+    return
+  }
+
+  _routeDeepLinkPayload(result.payload)
+}
+
+// Renderer calls this (via IPC) once it has mounted its deep-link listener.
+// Every valid link that arrived before renderer readiness is flushed in FIFO
+// arrival order. Payloads are delivered directly rather than serialized back
+// into URLs, preserving the exact validated parse result.
 ipcMain.handle('hermes:deep-link-ready', () => {
   _rendererReadyForDeepLink = true
-  if (_pendingDeepLink) {
-    const queued = _pendingDeepLink
-    _pendingDeepLink = null
-    handleDeepLink(
-      `${HERMES_PROTOCOL}://${queued.kind}/${encodeURIComponent(queued.name)}` +
-        (Object.keys(queued.params).length ? '?' + new URLSearchParams(queued.params).toString() : '')
-    )
+
+  const queued = _pendingDeepLinks.drain()
+
+  for (const payload of queued) {
+    _routeDeepLinkPayload(payload)
   }
+
   return { ok: true }
 })
 
 function registerDeepLinkProtocol() {
+  if (process.env.HERMES_DESKTOP_DISABLE_PROTOCOL_REGISTRATION === '1') {
+    rememberLog('[deeplink] protocol registration disabled by environment')
+    return
+  }
+
   try {
     if (process.defaultApp && process.argv.length >= 2) {
       // Dev: register with the electron exec path + entry script so the OS can
